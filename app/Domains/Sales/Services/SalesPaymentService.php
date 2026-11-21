@@ -11,11 +11,15 @@ use Brick\Math\BigDecimal;
 use Brick\Math\RoundingMode;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
+use App\Domains\Audit\Enums\AuditEvent;
+use App\Domains\Audit\Enums\AuditModule;
+use App\Domains\Audit\Services\AuditLogger;
 
 class SalesPaymentService
 {
     public function __construct(
         private SalesPaymentNumberGenerator $numberGenerator,
+        private AuditLogger $auditLogger,
     ) {}
 
     
@@ -175,6 +179,30 @@ class SalesPaymentService
                 ]);
             }
 
+            $this->auditLogger->log(
+                AuditEvent::PAYMENT_CREATED->value,
+                AuditModule::SALES_PAYMENTS->value,
+                "Created sales payment {$payment->payment_number}.",
+                [
+                    'subject_type' => SalesPayment::class,
+                    'subject_id' => $payment->id,
+                    'subject_label' => "Payment {$payment->payment_number}",
+                    'new_values' => [
+                        'status' => SalesPayment::STATUS_COMPLETED,
+                        'customer_id' => $payment->customer_id,
+                        'payment_method' => $payment->payment_method,
+                        'amount' => (string) $paymentAmount,
+                        'allocated_amount' => (string) $totalAllocated,
+                        'allocation_count' => count($preparedAllocations),
+                    ],
+                    'metadata' => [
+                        'payment_number' => $payment->payment_number,
+                        'payment_date' => $data['payment_date'],
+                        'invoice_ids' => $invoiceIds,
+                    ],
+                ],
+            );
+
             return $payment->load([
                 'customer',
                 'user',
@@ -182,8 +210,6 @@ class SalesPaymentService
             ]);
         }, 3);
     }
-
-    
     
     public function allocate(
         int $paymentId,
@@ -263,13 +289,16 @@ class SalesPaymentService
                 ->lockForUpdate()
                 ->first();
 
-            if ($existingAllocation) {
-                $newAmount = BigDecimal::of(
-                    (string) $existingAllocation->amount
-                )->plus($allocationAmount);
+            $previousAllocationAmount = $existingAllocation
+                ? BigDecimal::of((string) $existingAllocation->amount)
+                : BigDecimal::zero();
 
+            $newAllocationAmount = $previousAllocationAmount
+                ->plus($allocationAmount);
+
+            if ($existingAllocation) {
                 $existingAllocation->update([
-                    'amount' => (string) $newAmount,
+                    'amount' => (string) $newAllocationAmount,
                 ]);
             } else {
                 $payment->allocations()->create([
@@ -303,6 +332,31 @@ class SalesPaymentService
             $invoice->update([
                 'status' => $newStatus,
             ]);
+
+            $this->auditLogger->log(
+                AuditEvent::PAYMENT_ALLOCATED->value,
+                AuditModule::SALES_PAYMENTS->value,
+                "Allocated payment {$payment->payment_number} to invoice {$invoice->invoice_number}.",
+                [
+                    'subject_type' => SalesPayment::class,
+                    'subject_id' => $payment->id,
+                    'subject_label' => "Payment {$payment->payment_number}",
+                    'old_values' => [
+                        'invoice_id' => $invoice->id,
+                        'allocated_amount' => (string) $previousAllocationAmount,
+                    ],
+                    'new_values' => [
+                        'invoice_id' => $invoice->id,
+                        'allocated_amount' => (string) $newAllocationAmount,
+                        'invoice_status' => $newStatus,
+                    ],
+                    'metadata' => [
+                        'payment_number' => $payment->payment_number,
+                        'invoice_number' => $invoice->invoice_number,
+                        'allocation_added' => (string) $allocationAmount,
+                    ],
+                ],
+            );
 
             return $payment->load([
                 'customer',
@@ -350,6 +404,16 @@ class SalesPaymentService
                 ]);
             }
 
+            $allocationTotal = BigDecimal::zero();
+
+            foreach ($allocations as $allocation) {
+                $allocationTotal = $allocationTotal->plus(
+                    BigDecimal::of((string) $allocation->amount)
+                );
+            }
+
+            $oldStatus = $payment->status;
+
             // Cancel the payment so its allocations no longer count
             // toward invoice paid balances.
             $payment->update([
@@ -382,6 +446,30 @@ class SalesPaymentService
                     'status' => $newStatus,
                 ]);
             }
+
+            $this->auditLogger->log(
+                AuditEvent::PAYMENT_CANCELLED->value,
+                AuditModule::SALES_PAYMENTS->value,
+                "Cancelled sales payment {$payment->payment_number}.",
+                [
+                    'subject_type' => SalesPayment::class,
+                    'subject_id' => $payment->id,
+                    'subject_label' => "Payment {$payment->payment_number}",
+                    'old_values' => [
+                        'status' => $oldStatus,
+                    ],
+                    'new_values' => [
+                        'status' => SalesPayment::STATUS_CANCELLED,
+                    ],
+                    'metadata' => [
+                        'payment_number' => $payment->payment_number,
+                        'customer_id' => $payment->customer_id,
+                        'amount' => (string) $payment->amount,
+                        'allocated_amount' => (string) $allocationTotal,
+                        'affected_invoice_ids' => $invoiceIds,
+                    ],
+                ],
+            );
 
             return $payment->load([
                 'customer',

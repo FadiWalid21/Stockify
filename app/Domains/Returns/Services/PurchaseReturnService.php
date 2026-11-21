@@ -13,13 +13,18 @@ use App\Domains\Warehouse\Models\Warehouse;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
+use App\Domains\Audit\Enums\AuditEvent;
+use App\Domains\Audit\Enums\AuditModule;
+use App\Domains\Audit\Services\AuditLogger;
 
 class PurchaseReturnService
 {
     public function __construct(
         private readonly PurchaseReturnNumberGenerator $numberGenerator,
         private readonly InventoryService $inventoryService,
+        private readonly AuditLogger $auditLogger,
     ) {}
+    
     public function createDraft(User $user, array $data): PurchaseReturn
     {
         return DB::transaction(function () use ($user, $data) {
@@ -52,14 +57,14 @@ class PurchaseReturnService
             }
 
             $hasManualItems = collect($data['items'])->contains(
-                    fn (array $item) => empty($item['purchase_order_receipt_item_id'])
-                );
+                fn (array $item) => empty($item['purchase_order_receipt_item_id'])
+            );
 
-                if ($hasManualItems && blank($data['reason'] ?? null)) {
-                    throw ValidationException::withMessages([
-                        'reason' => 'A reason is required when creating manual purchase return items.',
-                    ]);
-                }
+            if ($hasManualItems && blank($data['reason'] ?? null)) {
+                throw ValidationException::withMessages([
+                    'reason' => 'A reason is required when creating manual purchase return items.',
+                ]);
+            }
 
             $purchaseReturn = PurchaseReturn::query()->create([
                 'company_id' => $companyId,
@@ -109,8 +114,6 @@ class PurchaseReturnService
                         ]);
                     }
 
-                    // Sum previous returns through Eloquent so the
-                    // relationship status filter is applied correctly.
                     $alreadyReturnedQuantity = \App\Domains\Returns\Models\PurchaseReturnItem::query()
                         ->where('purchase_order_receipt_item_id', $receiptItem->id)
                         ->whereHas('purchaseReturn', function ($query) {
@@ -195,7 +198,7 @@ class PurchaseReturnService
                 'subtotal' => round($subtotal, 4),
             ]);
 
-            return $purchaseReturn->load([
+            $purchaseReturn->load([
                 'supplier',
                 'warehouse',
                 'user',
@@ -203,6 +206,30 @@ class PurchaseReturnService
                 'items.purchaseOrder',
                 'items.purchaseOrderReceipt',
             ]);
+
+            $this->auditLogger->log(
+                AuditEvent::CREATED->value,
+                AuditModule::PURCHASE_RETURNS->value,
+                "Created purchase return {$purchaseReturn->return_number}.",
+                [
+                    'subject_type' => PurchaseReturn::class,
+                    'subject_id' => $purchaseReturn->id,
+                    'subject_label' => "Purchase return {$purchaseReturn->return_number}",
+                    'new_values' => [
+                        'status' => PurchaseReturnStatus::DRAFT->value,
+                        'supplier_id' => $supplier->id,
+                        'warehouse_id' => $warehouse->id,
+                        'subtotal' => (string) $purchaseReturn->subtotal,
+                        'item_count' => count($data['items']),
+                    ],
+                    'metadata' => [
+                        'return_number' => $purchaseReturn->return_number,
+                        'has_manual_items' => $hasManualItems,
+                    ],
+                ],
+            );
+
+            return $purchaseReturn;
         }, attempts: 3);
     }
 
@@ -226,11 +253,37 @@ class PurchaseReturnService
                 ]);
             }
 
+            $oldStatus = $purchaseReturn->status->value;
+
             $purchaseReturn->update([
                 'status' => PurchaseReturnStatus::APPROVED,
                 'approved_by' => $user->id,
                 'approved_at' => now(),
             ]);
+
+            $this->auditLogger->log(
+                AuditEvent::APPROVED->value,
+                AuditModule::PURCHASE_RETURNS->value,
+                "Approved purchase return {$purchaseReturn->return_number}.",
+                [
+                    'subject_type' => PurchaseReturn::class,
+                    'subject_id' => $purchaseReturn->id,
+                    'subject_label' => "Purchase return {$purchaseReturn->return_number}",
+                    'old_values' => [
+                        'status' => $oldStatus,
+                    ],
+                    'new_values' => [
+                        'status' => PurchaseReturnStatus::APPROVED->value,
+                        'approved_by' => $user->id,
+                    ],
+                    'metadata' => [
+                        'return_number' => $purchaseReturn->return_number,
+                        'supplier_id' => $purchaseReturn->supplier_id,
+                        'warehouse_id' => $purchaseReturn->warehouse_id,
+                        'item_count' => $purchaseReturn->items->count(),
+                    ],
+                ],
+            );
 
             return $purchaseReturn->fresh([
                 'supplier',
@@ -256,6 +309,9 @@ class PurchaseReturnService
                 ]);
             }
 
+            $oldStatus = $purchaseReturn->status->value;
+            $totalQuantity = 0;
+
             foreach ($purchaseReturn->items as $item) {
                 $this->inventoryService->stockOut(
                     user: $user,
@@ -265,6 +321,8 @@ class PurchaseReturnService
                     reference: $purchaseReturn->return_number,
                     notes: 'Purchase return to supplier.',
                 );
+
+                $totalQuantity += (float) $item->quantity;
             }
 
             $purchaseReturn->update([
@@ -273,6 +331,31 @@ class PurchaseReturnService
                 'dispatched_at' => now(),
                 'completed_at' => now(),
             ]);
+
+            $this->auditLogger->log(
+                AuditEvent::DISPATCHED->value,
+                AuditModule::PURCHASE_RETURNS->value,
+                "Dispatched purchase return {$purchaseReturn->return_number}.",
+                [
+                    'subject_type' => PurchaseReturn::class,
+                    'subject_id' => $purchaseReturn->id,
+                    'subject_label' => "Purchase return {$purchaseReturn->return_number}",
+                    'old_values' => [
+                        'status' => $oldStatus,
+                    ],
+                    'new_values' => [
+                        'status' => PurchaseReturnStatus::COMPLETED->value,
+                        'dispatched_by' => $user->id,
+                    ],
+                    'metadata' => [
+                        'return_number' => $purchaseReturn->return_number,
+                        'supplier_id' => $purchaseReturn->supplier_id,
+                        'warehouse_id' => $purchaseReturn->warehouse_id,
+                        'item_count' => $purchaseReturn->items->count(),
+                        'total_quantity' => $totalQuantity,
+                    ],
+                ],
+            );
 
             return $purchaseReturn->fresh([
                 'supplier',
@@ -301,9 +384,34 @@ class PurchaseReturnService
                 ]);
             }
 
+            $oldStatus = $purchaseReturn->status->value;
+
             $purchaseReturn->update([
                 'status' => PurchaseReturnStatus::CANCELLED,
             ]);
+
+            $this->auditLogger->log(
+                AuditEvent::CANCELLED->value,
+                AuditModule::PURCHASE_RETURNS->value,
+                "Cancelled purchase return {$purchaseReturn->return_number}.",
+                [
+                    'subject_type' => PurchaseReturn::class,
+                    'subject_id' => $purchaseReturn->id,
+                    'subject_label' => "Purchase return {$purchaseReturn->return_number}",
+                    'old_values' => [
+                        'status' => $oldStatus,
+                    ],
+                    'new_values' => [
+                        'status' => PurchaseReturnStatus::CANCELLED->value,
+                    ],
+                    'metadata' => [
+                        'return_number' => $purchaseReturn->return_number,
+                        'supplier_id' => $purchaseReturn->supplier_id,
+                        'warehouse_id' => $purchaseReturn->warehouse_id,
+                        'cancelled_by' => $user->id,
+                    ],
+                ],
+            );
 
             return $purchaseReturn->fresh([
                 'supplier',

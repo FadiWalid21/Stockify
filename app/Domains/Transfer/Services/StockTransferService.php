@@ -16,10 +16,16 @@ use App\Domains\Warehouse\Models\Warehouse;
 use App\Support\Query\Pagination;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
+use App\Domains\Audit\Enums\AuditEvent;
+use App\Domains\Audit\Enums\AuditModule;
+use App\Domains\Audit\Services\AuditLogger;
 
 class StockTransferService
 {
-    
+    public function __construct(
+        protected AuditLogger $auditLogger,
+    ) {}
+
     public function createDraft(
         User $user,
         int $fromWarehouseId,
@@ -86,9 +92,11 @@ class StockTransferService
             }
 
             foreach ($items as $item) {
-                if (! isset($item['product_id'], $item['quantity'])
+                if (
+                    ! isset($item['product_id'], $item['quantity'])
                     || ! is_numeric($item['quantity'])
-                    || (float) $item['quantity'] <= 0) {
+                    || (float) $item['quantity'] <= 0
+                ) {
                     throw ValidationException::withMessages([
                         'items' => 'Each item must have a valid product and positive quantity.',
                     ]);
@@ -132,6 +140,26 @@ class StockTransferService
                 ]);
             }
 
+            $this->auditLogger->log(
+                AuditEvent::CREATED->value,
+                AuditModule::TRANSFERS->value,
+                "Stock transfer #{$transfer->id} was created.",
+                [
+                    'subject_type' => StockTransfer::class,
+                    'subject_id' => $transfer->id,
+                    'subject_label' => "Transfer #{$transfer->id}",
+                    'new_values' => [
+                        'status' => StockTransferStatus::DRAFT->value,
+                        'from_warehouse_id' => $fromWarehouseId,
+                        'to_warehouse_id' => $toWarehouseId,
+                        'item_count' => count($items),
+                    ],
+                    'metadata' => [
+                        'reference' => $reference,
+                    ],
+                ],
+            );
+
             return $transfer->load([
                 'items.product',
                 'fromWarehouse',
@@ -140,39 +168,60 @@ class StockTransferService
         }, attempts: 3);
     }
 
-
+    
     public function approve(User $user, int $transferId): StockTransfer
-        {
-            return DB::transaction(function () use ($user, $transferId) {
-                $transfer = StockTransfer::query()
-                    ->lockForUpdate()
-                    ->findOrFail($transferId);
+    {
+        return DB::transaction(function () use ($user, $transferId) {
+            $transfer = StockTransfer::query()
+                ->lockForUpdate()
+                ->findOrFail($transferId);
 
-                if ($transfer->status !== StockTransferStatus::DRAFT) {
-                    throw ValidationException::withMessages([
-                        'status' => 'Only draft transfers can be approved.',
-                    ]);
-                }
-
-                $transfer->update([
-                    'status' => StockTransferStatus::APPROVED,
-                    'approved_by' => $user->id,
-                    'approved_at' => now(),
+            if ($transfer->status !== StockTransferStatus::DRAFT) {
+                throw ValidationException::withMessages([
+                    'status' => 'Only draft transfers can be approved.',
                 ]);
+            }
 
-                return $transfer->load([
-                    'items.product',
-                    'fromWarehouse',
-                    'toWarehouse',
-                    'creator',
-                    'approver',
-                    'canceller'
-                ]);
-            }, attempts: 3);
-        }
+            $previousStatus = $transfer->status instanceof StockTransferStatus
+                ? $transfer->status->value
+                : (string) $transfer->status;
 
+            $transfer->update([
+                'status' => StockTransferStatus::APPROVED,
+                'approved_by' => $user->id,
+                'approved_at' => now(),
+            ]);
 
+            $this->auditLogger->log(
+                AuditEvent::APPROVED->value,
+                AuditModule::TRANSFERS->value,
+                "Stock transfer #{$transfer->id} was approved.",
+                [
+                    'subject_type' => StockTransfer::class,
+                    'subject_id' => $transfer->id,
+                    'subject_label' => "Transfer #{$transfer->id}",
+                    'old_values' => [
+                        'status' => $previousStatus,
+                    ],
+                    'new_values' => [
+                        'status' => StockTransferStatus::APPROVED->value,
+                        'approved_by' => $user->id,
+                    ],
+                ],
+            );
 
+            return $transfer->load([
+                'items.product',
+                'fromWarehouse',
+                'toWarehouse',
+                'creator',
+                'approver',
+                'canceller',
+            ]);
+        }, attempts: 3);
+    }
+
+    
     public function dispatch(User $user, int $transferId): StockTransfer
     {
         return DB::transaction(function () use ($user, $transferId) {
@@ -186,6 +235,10 @@ class StockTransferService
                     'status' => 'Only approved transfers can be dispatched.',
                 ]);
             }
+
+            $previousStatus = $transfer->status instanceof StockTransferStatus
+                ? $transfer->status->value
+                : (string) $transfer->status;
 
             $items = $transfer->items->sortBy('product_id');
             $productIds = $items->pluck('product_id')->all();
@@ -263,17 +316,40 @@ class StockTransferService
                 'status' => StockTransferStatus::IN_TRANSIT,
             ]);
 
+            $this->auditLogger->log(
+                AuditEvent::DISPATCHED->value,
+                AuditModule::TRANSFERS->value,
+                "Stock transfer #{$transfer->id} was dispatched.",
+                [
+                    'subject_type' => StockTransfer::class,
+                    'subject_id' => $transfer->id,
+                    'subject_label' => "Transfer #{$transfer->id}",
+                    'old_values' => [
+                        'status' => $previousStatus,
+                    ],
+                    'new_values' => [
+                        'status' => StockTransferStatus::IN_TRANSIT->value,
+                    ],
+                    'metadata' => [
+                        'inventory_operation_id' => $operation->id,
+                        'from_warehouse_id' => $transfer->from_warehouse_id,
+                        'to_warehouse_id' => $transfer->to_warehouse_id,
+                        'item_count' => $items->count(),
+                        'total_quantity_dispatched' => (string) $items->sum('quantity'),
+                    ],
+                ],
+            );
+
             return $transfer->load([
                 'items.product',
                 'fromWarehouse',
                 'toWarehouse',
                 'creator',
                 'approver',
-                'canceller'
+                'canceller',
             ]);
         }, attempts: 3);
     }
-
 
     public function receive(User $user, int $transferId): StockTransfer
     {
@@ -288,6 +364,10 @@ class StockTransferService
                     'status' => 'Only in-transit transfers can be received.',
                 ]);
             }
+
+            $previousStatus = $transfer->status instanceof StockTransferStatus
+                ? $transfer->status->value
+                : (string) $transfer->status;
 
             $items = $transfer->items->sortBy('product_id');
             $productIds = $items->pluck('product_id')->all();
@@ -345,6 +425,31 @@ class StockTransferService
                 'received_by' => $user->id,
                 'received_at' => now(),
             ]);
+
+            $this->auditLogger->log(
+                AuditEvent::RECEIVED->value,
+                AuditModule::TRANSFERS->value,
+                "Stock transfer #{$transfer->id} was received.",
+                [
+                    'subject_type' => StockTransfer::class,
+                    'subject_id' => $transfer->id,
+                    'subject_label' => "Transfer #{$transfer->id}",
+                    'old_values' => [
+                        'status' => $previousStatus,
+                    ],
+                    'new_values' => [
+                        'status' => StockTransferStatus::RECEIVED->value,
+                        'received_by' => $user->id,
+                    ],
+                    'metadata' => [
+                        'inventory_operation_id' => $operation->id,
+                        'from_warehouse_id' => $transfer->from_warehouse_id,
+                        'to_warehouse_id' => $transfer->to_warehouse_id,
+                        'item_count' => $items->count(),
+                        'total_quantity_received' => (string) $items->sum('quantity'),
+                    ],
+                ],
+            );
 
             return $transfer->load([
                 'items.product',
@@ -435,11 +540,33 @@ class StockTransferService
                 ]);
             }
 
+            $previousStatus = $transfer->status instanceof StockTransferStatus
+                ? $transfer->status->value
+                : (string) $transfer->status;
+
             $transfer->update([
                 'status' => StockTransferStatus::CANCELLED,
                 'cancelled_by' => $user->id,
                 'cancelled_at' => now(),
             ]);
+
+            $this->auditLogger->log(
+                AuditEvent::CANCELLED->value,
+                AuditModule::TRANSFERS->value,
+                "Stock transfer #{$transfer->id} was cancelled.",
+                [
+                    'subject_type' => StockTransfer::class,
+                    'subject_id' => $transfer->id,
+                    'subject_label' => "Transfer #{$transfer->id}",
+                    'old_values' => [
+                        'status' => $previousStatus,
+                    ],
+                    'new_values' => [
+                        'status' => StockTransferStatus::CANCELLED->value,
+                        'cancelled_by' => $user->id,
+                    ],
+                ],
+            );
 
             return $transfer->load([
                 'fromWarehouse',

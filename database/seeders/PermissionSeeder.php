@@ -106,6 +106,11 @@ class PermissionSeeder extends Seeder
             ['name' => 'View Purchase Reports', 'key' => 'reports.purchases.view'],
             ['name' => 'View Inventory Reports', 'key' => 'reports.inventory.view'],
             ['name' => 'View Financial Reports', 'key' => 'reports.financial.view'],
+
+            // Audit and Activity Logs
+            ['name' => 'View Audit Logs', 'key' => 'audit_logs.view'],
+            ['name' => 'Export Audit Logs', 'key' => 'audit_logs.export'],
+            ['name' => 'View Activity Logs', 'key' => 'activity_logs.view'],
             
         ];
 

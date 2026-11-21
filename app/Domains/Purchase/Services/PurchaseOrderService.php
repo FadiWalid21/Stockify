@@ -13,12 +13,16 @@ use App\Support\Query\Pagination;
 use App\Support\Query\QueryFilter;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
+use App\Domains\Audit\Enums\AuditEvent;
+use App\Domains\Audit\Enums\AuditModule;
+use App\Domains\Audit\Services\AuditLogger;
 
 class PurchaseOrderService
 {
     public function __construct(
         protected PurchaseOrderNumberGenerator $numberGenerator,
         protected InventoryService $inventoryService,
+        protected AuditLogger $auditLogger,
     ) {}
 
     public function createDraft(
@@ -85,6 +89,26 @@ class PurchaseOrderService
                 ]);
             }
 
+            $this->auditLogger->log(
+                AuditEvent::CREATED->value,
+                AuditModule::PURCHASE_ORDERS->value,
+                "Purchase order {$purchaseOrder->order_number} was created.",
+                [
+                    'subject_type' => PurchaseOrder::class,
+                    'subject_id' => $purchaseOrder->id,
+                    'subject_label' => $purchaseOrder->order_number,
+                    'new_values' => [
+                        'status' => 'draft',
+                        'supplier_id' => $supplier->id,
+                        'warehouse_id' => $warehouse->id,
+                        'item_count' => $items->count(),
+                    ],
+                    'metadata' => [
+                        'order_number' => $purchaseOrder->order_number,
+                    ],
+                ],
+            );
+
             return $purchaseOrder->load([
                 'supplier',
                 'warehouse',
@@ -94,6 +118,7 @@ class PurchaseOrderService
         }, attempts: 3);
     }
 
+    
     public function approve(
         User $user,
         int $purchaseOrderId,
@@ -109,11 +134,32 @@ class PurchaseOrderService
                 ]);
             }
 
+            $previousStatus = $purchaseOrder->status->value
+                ?? $purchaseOrder->status;
+
             $purchaseOrder->update([
                 'status' => PurchaseOrderStatus::APPROVED,
                 'approved_by' => $user->id,
                 'approved_at' => now(),
             ]);
+
+            $this->auditLogger->log(
+                AuditEvent::APPROVED->value,
+                AuditModule::PURCHASE_ORDERS->value,
+                "Purchase order {$purchaseOrder->order_number} was approved.",
+                [
+                    'subject_type' => PurchaseOrder::class,
+                    'subject_id' => $purchaseOrder->id,
+                    'subject_label' => $purchaseOrder->order_number,
+                    'old_values' => [
+                        'status' => $previousStatus,
+                    ],
+                    'new_values' => [
+                        'status' => PurchaseOrderStatus::APPROVED->value,
+                        'approved_by' => $user->id,
+                    ],
+                ],
+            );
 
             return $purchaseOrder->load([
                 'supplier',
@@ -125,6 +171,7 @@ class PurchaseOrderService
         }, attempts: 3);
     }
 
+    
     public function cancel(
         User $user,
         int $purchaseOrderId,
@@ -143,11 +190,32 @@ class PurchaseOrderService
                 ]);
             }
 
+            $previousStatus = $purchaseOrder->status->value
+                ?? $purchaseOrder->status;
+
             $purchaseOrder->update([
                 'status' => PurchaseOrderStatus::CANCELLED,
                 'cancelled_by' => $user->id,
                 'cancelled_at' => now(),
             ]);
+
+            $this->auditLogger->log(
+                AuditEvent::CANCELLED->value,
+                AuditModule::PURCHASE_ORDERS->value,
+                "Purchase order {$purchaseOrder->order_number} was cancelled.",
+                [
+                    'subject_type' => PurchaseOrder::class,
+                    'subject_id' => $purchaseOrder->id,
+                    'subject_label' => $purchaseOrder->order_number,
+                    'old_values' => [
+                        'status' => $previousStatus,
+                    ],
+                    'new_values' => [
+                        'status' => PurchaseOrderStatus::CANCELLED->value,
+                        'cancelled_by' => $user->id,
+                    ],
+                ],
+            );
 
             return $purchaseOrder->load([
                 'supplier',
@@ -159,6 +227,7 @@ class PurchaseOrderService
         }, attempts: 3);
     }
 
+    
     public function receive(
         User $user,
         int $purchaseOrderId,
@@ -178,6 +247,10 @@ class PurchaseOrderService
                     'status' => 'Only approved or partially received purchase orders can receive goods.',
                 ]);
             }
+
+            $previousStatus = $purchaseOrder->status instanceof PurchaseOrderStatus
+                ? $purchaseOrder->status->value
+                : (string) $purchaseOrder->status;
 
             $receivedItems = collect($data['items']);
 
@@ -268,11 +341,38 @@ class PurchaseOrderService
                     >= round((float) $orderItem->quantity, 4);
             });
 
+            $newStatus = $allItemsReceived
+                ? PurchaseOrderStatus::RECEIVED
+                : PurchaseOrderStatus::PARTIALLY_RECEIVED;
+
             $purchaseOrder->update([
-                'status' => $allItemsReceived
-                    ? PurchaseOrderStatus::RECEIVED
-                    : PurchaseOrderStatus::PARTIALLY_RECEIVED,
+                'status' => $newStatus,
             ]);
+
+            $this->auditLogger->log(
+                AuditEvent::RECEIVED->value,
+                AuditModule::PURCHASE_ORDERS->value,
+                "Goods were received against purchase order {$purchaseOrder->order_number}.",
+                [
+                    'subject_type' => PurchaseOrder::class,
+                    'subject_id' => $purchaseOrder->id,
+                    'subject_label' => $purchaseOrder->order_number,
+                    'old_values' => [
+                        'status' => $previousStatus,
+                    ],
+                    'new_values' => [
+                        'status' => $newStatus->value,
+                    ],
+                    'metadata' => [
+                        'receipt_id' => $receipt->id,
+                        'reference' => $receipt->reference,
+                        'received_item_count' => $receivedItems->count(),
+                        'total_quantity_received' => (string) $receivedItems->sum(
+                            'quantity_received'
+                        ),
+                    ],
+                ],
+            );
 
             return $purchaseOrder->fresh()->load([
                 'supplier',
@@ -286,12 +386,14 @@ class PurchaseOrderService
         }, attempts: 3);
     }
 
+    
     public function updateDraft(
         int $purchaseOrderId,
         array $data,
     ): PurchaseOrder {
         return DB::transaction(function () use ($purchaseOrderId, $data) {
             $purchaseOrder = PurchaseOrder::query()
+                ->with('items')
                 ->lockForUpdate()
                 ->findOrFail($purchaseOrderId);
 
@@ -301,66 +403,64 @@ class PurchaseOrderService
                 ]);
             }
 
-            // Validate supplier if supplied.
-            if (array_key_exists('supplier_id', $data)) {
-                $supplier = Supplier::query()
-                    ->lockForUpdate()
-                    ->findOrFail($data['supplier_id']);
+            $oldValues = [
+                'supplier_id' => $purchaseOrder->supplier_id,
+                'warehouse_id' => $purchaseOrder->warehouse_id,
+                'order_date' => $purchaseOrder->order_date?->toDateString(),
+                'expected_at' => $purchaseOrder->expected_at?->toDateString(),
+                'item_count' => $purchaseOrder->items->count(),
+            ];
 
-                if (! $supplier->is_active) {
-                    throw ValidationException::withMessages([
-                        'supplier_id' => 'The selected supplier is inactive.',
-                    ]);
-                }
+            $updateData = [];
+
+            if (isset($data['supplier_id'])) {
+                $supplier = Supplier::query()->findOrFail($data['supplier_id']);
+                $updateData['supplier_id'] = $supplier->id;
             }
 
-            // Validate warehouse if supplied.
-            if (array_key_exists('warehouse_id', $data)) {
-                $warehouse = Warehouse::query()
-                    ->lockForUpdate()
-                    ->findOrFail($data['warehouse_id']);
-
-                if (! $warehouse->is_active) {
-                    throw ValidationException::withMessages([
-                        'warehouse_id' => 'The selected warehouse is inactive.',
-                    ]);
-                }
+            if (isset($data['warehouse_id'])) {
+                $warehouse = Warehouse::query()->findOrFail($data['warehouse_id']);
+                $updateData['warehouse_id'] = $warehouse->id;
             }
 
-            // Replace order items only when items are included in the request.
+            if (array_key_exists('order_date', $data)) {
+                $updateData['order_date'] = $data['order_date'];
+            }
+
+            if (array_key_exists('expected_at', $data)) {
+                $updateData['expected_at'] = $data['expected_at'];
+            }
+
+            if (array_key_exists('notes', $data)) {
+                $updateData['notes'] = $data['notes'];
+            }
+
             if (array_key_exists('items', $data)) {
-                $items = collect($data['items']);
-
-                if ($items->isEmpty()) {
+                if (empty($data['items'])) {
                     throw ValidationException::withMessages([
                         'items' => 'A purchase order must contain at least one item.',
                     ]);
                 }
 
-                if (
-                    $items->pluck('product_id')->unique()->count()
-                    !== $items->count()
-                ) {
+                $productIds = collect($data['items'])
+                    ->pluck('product_id')
+                    ->unique()
+                    ->values();
+
+                $products = Product::query()
+                    ->whereIn('id', $productIds)
+                    ->get()
+                    ->keyBy('id');
+
+                if ($products->count() !== $productIds->count()) {
                     throw ValidationException::withMessages([
-                        'items' => 'Each product can only appear once in a purchase order.',
+                        'items' => 'One or more selected products are invalid.',
                     ]);
-                }
-
-                foreach ($items as $item) {
-                    $product = Product::query()
-                        ->lockForUpdate()
-                        ->findOrFail($item['product_id']);
-
-                    if (! $product->is_active) {
-                        throw ValidationException::withMessages([
-                            'items' => "Product {$product->name} is inactive.",
-                        ]);
-                    }
                 }
 
                 $purchaseOrder->items()->delete();
 
-                foreach ($items as $item) {
+                foreach ($data['items'] as $item) {
                     $purchaseOrder->items()->create([
                         'product_id' => $item['product_id'],
                         'quantity' => $item['quantity'],
@@ -369,17 +469,34 @@ class PurchaseOrderService
                 }
             }
 
-            $purchaseOrder->update([
-                'supplier_id' => $data['supplier_id'] ?? $purchaseOrder->supplier_id,
-                'warehouse_id' => $data['warehouse_id'] ?? $purchaseOrder->warehouse_id,
-                'order_date' => $data['order_date'] ?? $purchaseOrder->order_date,
-                'expected_at' => array_key_exists('expected_at', $data)
-                    ? $data['expected_at']
-                    : $purchaseOrder->expected_at,
-                'notes' => array_key_exists('notes', $data)
-                    ? $data['notes']
-                    : $purchaseOrder->notes,
-            ]);
+            if ($updateData !== []) {
+                $purchaseOrder->update($updateData);
+            }
+
+            $purchaseOrder->refresh()->load('items');
+
+            $newValues = [
+                'supplier_id' => $purchaseOrder->supplier_id,
+                'warehouse_id' => $purchaseOrder->warehouse_id,
+                'order_date' => $purchaseOrder->order_date?->toDateString(),
+                'expected_at' => $purchaseOrder->expected_at?->toDateString(),
+                'item_count' => $purchaseOrder->items->count(),
+            ];
+
+            if ($oldValues !== $newValues) {
+                $this->auditLogger->log(
+                    AuditEvent::UPDATED->value,
+                    AuditModule::PURCHASE_ORDERS->value,
+                    "Draft purchase order {$purchaseOrder->order_number} was updated.",
+                    [
+                        'subject_type' => PurchaseOrder::class,
+                        'subject_id' => $purchaseOrder->id,
+                        'subject_label' => $purchaseOrder->order_number,
+                        'old_values' => $oldValues,
+                        'new_values' => $newValues,
+                    ],
+                );
+            }
 
             return $purchaseOrder->fresh()->load([
                 'supplier',

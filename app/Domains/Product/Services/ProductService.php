@@ -9,9 +9,16 @@ use App\Support\Query\QueryFilter;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
+use App\Domains\Audit\Enums\AuditEvent;
+use App\Domains\Audit\Enums\AuditModule;
+use App\Domains\Audit\Services\AuditLogger;
 
 class ProductService
 {
+    public function __construct(
+        private readonly AuditLogger $auditLogger,
+    ) {}
+
     public function getAll(array $params = []): LengthAwarePaginator
     {
         $query = Product::query();
@@ -54,15 +61,63 @@ class ProductService
                 $data['sku'] = $this->generateSku();
             }
 
-            return Product::create($data);
+            $product = Product::create($data);
+
+            $this->auditLogger->log(
+                AuditEvent::CREATED->value,
+                AuditModule::PRODUCTS->value,
+                "Created product {$product->name}.",
+                [
+                    'subject_type' => Product::class,
+                    'subject_id' => $product->id,
+                    'subject_label' => $product->name,
+                    'new_values' => [
+                        'name' => $product->name,
+                        'sku' => $product->sku,
+                        'category_id' => $product->category_id,
+                        'unit_id' => $product->unit_id,
+                        'is_active' => $product->is_active,
+                    ],
+                ],
+            );
+
+            return $product;
         });
     }
 
     public function update(Product $product, array $data): Product
     {
-        $product->update($data);
+        $oldValues = [
+            'name' => $product->name,
+            'sku' => $product->sku,
+            'category_id' => $product->category_id,
+            'unit_id' => $product->unit_id,
+            'is_active' => $product->is_active,
+        ];
 
-        return $product->refresh();
+        $product->update($data);
+        $product->refresh();
+
+        $this->auditLogger->log(
+            AuditEvent::UPDATED->value,
+            AuditModule::PRODUCTS->value,
+            "Updated product {$product->name}.",
+            [
+                'subject_type' => Product::class,
+                'subject_id' => $product->id,
+                'subject_label' => $product->name,
+                'old_values' => $oldValues,
+                'new_values' => [
+                    'name' => $product->name,
+                    'sku' => $product->sku,
+                    'category_id' => $product->category_id,
+                    'unit_id' => $product->unit_id,
+                    'is_active' => $product->is_active,
+                ],
+            ],
+        );
+
+        return $product;
     }
 
     public function delete(Product $product): void
@@ -78,7 +133,37 @@ class ProductService
             ]);
         }
 
-        $product->delete();
+        $oldValues = [
+            'name' => $product->name,
+            'sku' => $product->sku,
+            'category_id' => $product->category_id,
+            'unit_id' => $product->unit_id,
+            'is_active' => $product->is_active,
+        ];
+
+        $productId = $product->id;
+        $productName = $product->name;
+
+        DB::transaction(function () use (
+            $product,
+            $productId,
+            $productName,
+            $oldValues,
+        ) {
+            $product->delete();
+
+            $this->auditLogger->log(
+                AuditEvent::DELETED->value,
+                AuditModule::PRODUCTS->value,
+                "Deleted product {$productName}.",
+                [
+                    'subject_type' => Product::class,
+                    'subject_id' => $productId,
+                    'subject_label' => $productName,
+                    'old_values' => $oldValues,
+                ],
+            );
+        });
     }
 
     private function generateSku(): string
@@ -130,19 +215,75 @@ class ProductService
 
     public function deactivate(Product $product): Product
     {
+        if (! $product->is_active) {
+            return $product;
+        }
+
+        $oldStatus = $product->is_active;
+
         $product->update([
             'is_active' => false,
         ]);
 
-        return $product->refresh();
+        $product->refresh();
+
+        $this->auditLogger->log(
+            AuditEvent::UPDATED->value,
+            AuditModule::PRODUCTS->value,
+            "Deactivated product {$product->name}.",
+            [
+                'subject_type' => Product::class,
+                'subject_id' => $product->id,
+                'subject_label' => $product->name,
+                'old_values' => [
+                    'is_active' => $oldStatus,
+                ],
+                'new_values' => [
+                    'is_active' => false,
+                ],
+                'metadata' => [
+                    'action' => 'deactivated',
+                ],
+            ],
+        );
+
+        return $product;
     }
 
     public function activate(Product $product): Product
     {
+        if ($product->is_active) {
+            return $product;
+        }
+
+        $oldStatus = $product->is_active;
+
         $product->update([
             'is_active' => true,
         ]);
 
-        return $product->refresh();
+        $product->refresh();
+
+        $this->auditLogger->log(
+            AuditEvent::UPDATED->value,
+            AuditModule::PRODUCTS->value,
+            "Activated product {$product->name}.",
+            [
+                'subject_type' => Product::class,
+                'subject_id' => $product->id,
+                'subject_label' => $product->name,
+                'old_values' => [
+                    'is_active' => $oldStatus,
+                ],
+                'new_values' => [
+                    'is_active' => true,
+                ],
+                'metadata' => [
+                    'action' => 'activated',
+                ],
+            ],
+        );
+
+        return $product;
     }
 }

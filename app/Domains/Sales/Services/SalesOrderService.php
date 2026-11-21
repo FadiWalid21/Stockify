@@ -13,14 +13,19 @@ use App\Support\Query\Pagination;
 use App\Support\Query\QueryFilter;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
+use App\Domains\Audit\Enums\AuditEvent;
+use App\Domains\Audit\Enums\AuditModule;
+use App\Domains\Audit\Services\AuditLogger;
 
 class SalesOrderService
 {
     public function __construct(
-    private SalesOrderNumberGenerator $numberGenerator,
-    private InventoryService $inventoryService,
+        private SalesOrderNumberGenerator $numberGenerator,
+        private InventoryService $inventoryService,
+        private AuditLogger $auditLogger,
 ) {}
 
+    
     public function createDraft(User $user, array $data): SalesOrder
     {
         return DB::transaction(function () use ($user, $data) {
@@ -111,6 +116,24 @@ class SalesOrderService
                 ]);
             }
 
+            $this->auditLogger->log(
+                AuditEvent::CREATED->value,
+                AuditModule::SALES_ORDERS->value,
+                "Created sales order {$order->order_number}.",
+                [
+                    'subject_type' => SalesOrder::class,
+                    'subject_id' => $order->id,
+                    'subject_label' => "Sales order {$order->order_number}",
+                    'new_values' => [
+                        'status' => SalesOrderStatus::DRAFT->value,
+                        'customer_id' => $customer->id,
+                        'warehouse_id' => $warehouse->id,
+                        'subtotal' => (string) $order->subtotal,
+                        'item_count' => count($data['items']),
+                    ],
+                ],
+            );
+
             return $order->load([
                 'customer',
                 'warehouse',
@@ -133,10 +156,29 @@ class SalesOrderService
                 ]);
             }
 
+            $previousStatus = $order->status->value;
+
             $order->update([
                 'status' => SalesOrderStatus::PLACED,
                 'placed_at' => now(),
             ]);
+
+            $this->auditLogger->log(
+                AuditEvent::UPDATED->value,
+                AuditModule::SALES_ORDERS->value,
+                "Placed sales order {$order->order_number}.",
+                [
+                    'subject_type' => SalesOrder::class,
+                    'subject_id' => $order->id,
+                    'subject_label' => "Sales order {$order->order_number}",
+                    'old_values' => [
+                        'status' => $previousStatus,
+                    ],
+                    'new_values' => [
+                        'status' => SalesOrderStatus::PLACED->value,
+                    ],
+                ],
+            );
 
             return $order->load([
                 'customer',
@@ -160,11 +202,31 @@ class SalesOrderService
                 ]);
             }
 
+            $previousStatus = $order->status->value;
+
             $order->update([
                 'status' => SalesOrderStatus::CONFIRMED,
                 'confirmed_by' => $user->id,
                 'confirmed_at' => now(),
             ]);
+
+            $this->auditLogger->log(
+                AuditEvent::APPROVED->value,
+                AuditModule::SALES_ORDERS->value,
+                "Confirmed sales order {$order->order_number}.",
+                [
+                    'subject_type' => SalesOrder::class,
+                    'subject_id' => $order->id,
+                    'subject_label' => "Sales order {$order->order_number}",
+                    'old_values' => [
+                        'status' => $previousStatus,
+                    ],
+                    'new_values' => [
+                        'status' => SalesOrderStatus::CONFIRMED->value,
+                        'confirmed_by' => $user->id,
+                    ],
+                ],
+            );
 
             return $order->load([
                 'customer',
@@ -193,11 +255,31 @@ class SalesOrderService
                 ]);
             }
 
+            $previousStatus = $order->status->value;
+
             $order->update([
                 'status' => SalesOrderStatus::CANCELLED,
                 'cancelled_by' => $user->id,
                 'cancelled_at' => now(),
             ]);
+
+            $this->auditLogger->log(
+                AuditEvent::CANCELLED->value,
+                AuditModule::SALES_ORDERS->value,
+                "Cancelled sales order {$order->order_number}.",
+                [
+                    'subject_type' => SalesOrder::class,
+                    'subject_id' => $order->id,
+                    'subject_label' => "Sales order {$order->order_number}",
+                    'old_values' => [
+                        'status' => $previousStatus,
+                    ],
+                    'new_values' => [
+                        'status' => SalesOrderStatus::CANCELLED->value,
+                        'cancelled_by' => $user->id,
+                    ],
+                ],
+            );
 
             return $order->load([
                 'customer',
@@ -225,6 +307,15 @@ class SalesOrderService
                     'status' => 'Only draft sales orders can be updated.',
                 ]);
             }
+
+            $previousValues = [
+                'customer_id' => $order->customer_id,
+                'warehouse_id' => $order->warehouse_id,
+                'order_date' => $order->order_date?->toDateString(),
+                'expected_at' => $order->expected_at?->toDateTimeString(),
+                'subtotal' => (string) $order->subtotal,
+                'item_count' => $order->items->count(),
+            ];
 
             $customerId = $data['customer_id'] ?? $order->customer_id;
             $warehouseId = $data['warehouse_id'] ?? $order->warehouse_id;
@@ -321,7 +412,29 @@ class SalesOrderService
                 'notes' => $data['notes'] ?? $order->notes,
             ]);
 
-            return $order->fresh()->load([
+            $order->refresh()->load('items');
+
+            $this->auditLogger->log(
+                AuditEvent::UPDATED->value,
+                AuditModule::SALES_ORDERS->value,
+                "Updated draft sales order {$order->order_number}.",
+                [
+                    'subject_type' => SalesOrder::class,
+                    'subject_id' => $order->id,
+                    'subject_label' => "Sales order {$order->order_number}",
+                    'old_values' => $previousValues,
+                    'new_values' => [
+                        'customer_id' => $order->customer_id,
+                        'warehouse_id' => $order->warehouse_id,
+                        'order_date' => $order->order_date?->toDateString(),
+                        'expected_at' => $order->expected_at?->toDateTimeString(),
+                        'subtotal' => (string) $order->subtotal,
+                        'item_count' => $order->items->count(),
+                    ],
+                ],
+            );
+
+            return $order->load([
                 'customer',
                 'warehouse',
                 'creator',
@@ -356,6 +469,8 @@ class SalesOrderService
                 ]);
             }
 
+            $previousStatus = $order->status->value;
+
             $itemIds = array_column($data['items'], 'sales_order_item_id');
 
             if (count($itemIds) !== count(array_unique($itemIds))) {
@@ -372,6 +487,8 @@ class SalesOrderService
                 'reference' => $data['reference'] ?? null,
                 'notes' => $data['notes'] ?? null,
             ]);
+
+            $totalQuantityDispatched = 0;
 
             foreach ($data['items'] as $item) {
                 $orderItem = $orderItems->get($item['sales_order_item_id']);
@@ -415,6 +532,8 @@ class SalesOrderService
                     $data['reference'] ?? null,
                     $data['notes'] ?? null,
                 );
+
+                $totalQuantityDispatched += $quantity;
             }
 
             $allItemsFulfilled = $order->items->every(function ($orderItem) {
@@ -424,11 +543,37 @@ class SalesOrderService
                 return $dispatched >= (float) $orderItem->quantity;
             });
 
+            $newStatus = $allItemsFulfilled
+                ? SalesOrderStatus::FULFILLED
+                : SalesOrderStatus::PARTIALLY_FULFILLED;
+
             $order->update([
-                'status' => $allItemsFulfilled
-                    ? SalesOrderStatus::FULFILLED
-                    : SalesOrderStatus::PARTIALLY_FULFILLED,
+                'status' => $newStatus,
             ]);
+
+            $this->auditLogger->log(
+                AuditEvent::DISPATCHED->value,
+                AuditModule::SALES_ORDERS->value,
+                "Dispatched sales order {$order->order_number}.",
+                [
+                    'subject_type' => SalesOrder::class,
+                    'subject_id' => $order->id,
+                    'subject_label' => "Sales order {$order->order_number}",
+                    'old_values' => [
+                        'status' => $previousStatus,
+                    ],
+                    'new_values' => [
+                        'status' => $newStatus->value,
+                    ],
+                    'metadata' => [
+                        'fulfillment_id' => $fulfillment->id,
+                        'warehouse_id' => $order->warehouse_id,
+                        'item_count' => count($data['items']),
+                        'total_quantity_dispatched' => $totalQuantityDispatched,
+                        'reference' => $data['reference'] ?? null,
+                    ],
+                ],
+            );
 
             return $order->fresh()->load([
                 'customer',

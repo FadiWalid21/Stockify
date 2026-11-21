@@ -18,12 +18,16 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 use Brick\Math\BigDecimal;
 use Brick\Math\RoundingMode;
+use App\Domains\Audit\Enums\AuditEvent;
+use App\Domains\Audit\Enums\AuditModule;
+use App\Domains\Audit\Services\AuditLogger;
 
 class SalesReturnService
 {
     public function __construct(
         private readonly SalesReturnNumberGenerator $numberGenerator,
         private readonly InventoryService $inventoryService,
+        private readonly AuditLogger $auditLogger,
     ) {}
 
     
@@ -187,12 +191,36 @@ class SalesReturnService
                 $subtotal = $subtotal->plus($lineTotal);
             }
 
+            $formattedSubtotal = (string) $subtotal->toScale(
+                4,
+                RoundingMode::HalfUp
+            );
+
             $salesReturn->update([
-                'subtotal' => (string) $subtotal->toScale(
-                    4,
-                    RoundingMode::HalfUp
-                ),
+                'subtotal' => $formattedSubtotal,
             ]);
+
+            $this->auditLogger->log(
+                AuditEvent::CREATED->value,
+                AuditModule::SALES_RETURNS->value,
+                "Created sales return {$salesReturn->return_number}.",
+                [
+                    'subject_type' => SalesReturn::class,
+                    'subject_id' => $salesReturn->id,
+                    'subject_label' => "Sales return {$salesReturn->return_number}",
+                    'new_values' => [
+                        'status' => SalesReturnStatus::DRAFT->value,
+                        'customer_id' => $salesReturn->customer_id,
+                        'sales_order_id' => $salesOrder->id,
+                        'warehouse_id' => $warehouse->id,
+                        'subtotal' => $formattedSubtotal,
+                        'item_count' => count($data['items']),
+                    ],
+                    'metadata' => [
+                        'return_number' => $salesReturn->return_number,
+                    ],
+                ],
+            );
 
             return $salesReturn->load([
                 'customer',
@@ -206,8 +234,6 @@ class SalesReturnService
             ]);
         }, 3);
     }
-
-
 
     public function approve(User $user, int $salesReturnId): SalesReturn
     {
@@ -229,11 +255,38 @@ class SalesReturnService
                 ]);
             }
 
+            $oldStatus = $salesReturn->status->value;
+
             $salesReturn->update([
                 'status' => SalesReturnStatus::APPROVED,
                 'approved_by' => $user->id,
                 'approved_at' => now(),
             ]);
+
+            $this->auditLogger->log(
+                AuditEvent::APPROVED->value,
+                AuditModule::SALES_RETURNS->value,
+                "Approved sales return {$salesReturn->return_number}.",
+                [
+                    'subject_type' => SalesReturn::class,
+                    'subject_id' => $salesReturn->id,
+                    'subject_label' => "Sales return {$salesReturn->return_number}",
+                    'old_values' => [
+                        'status' => $oldStatus,
+                    ],
+                    'new_values' => [
+                        'status' => SalesReturnStatus::APPROVED->value,
+                        'approved_by' => $user->id,
+                    ],
+                    'metadata' => [
+                        'return_number' => $salesReturn->return_number,
+                        'customer_id' => $salesReturn->customer_id,
+                        'sales_order_id' => $salesReturn->sales_order_id,
+                        'warehouse_id' => $salesReturn->warehouse_id,
+                        'item_count' => $salesReturn->items->count(),
+                    ],
+                ],
+            );
 
             return $salesReturn->fresh([
                 'customer',
@@ -266,6 +319,9 @@ class SalesReturnService
                 ]);
             }
 
+            $oldStatus = $salesReturn->status->value;
+            $totalQuantity = BigDecimal::zero();
+
             foreach ($salesReturn->items as $item) {
                 $this->inventoryService->stockIn(
                     user: $user,
@@ -275,6 +331,10 @@ class SalesReturnService
                     reference: $salesReturn->return_number,
                     notes: 'Goods received from customer sales return.',
                 );
+
+                $totalQuantity = $totalQuantity->plus(
+                    BigDecimal::of((string) $item->quantity)
+                );
             }
 
             $salesReturn->update([
@@ -282,6 +342,35 @@ class SalesReturnService
                 'received_by' => $user->id,
                 'received_at' => now(),
             ]);
+
+            $this->auditLogger->log(
+                AuditEvent::RECEIVED->value,
+                AuditModule::SALES_RETURNS->value,
+                "Received sales return {$salesReturn->return_number}.",
+                [
+                    'subject_type' => SalesReturn::class,
+                    'subject_id' => $salesReturn->id,
+                    'subject_label' => "Sales return {$salesReturn->return_number}",
+                    'old_values' => [
+                        'status' => $oldStatus,
+                    ],
+                    'new_values' => [
+                        'status' => SalesReturnStatus::RECEIVED->value,
+                        'received_by' => $user->id,
+                    ],
+                    'metadata' => [
+                        'return_number' => $salesReturn->return_number,
+                        'customer_id' => $salesReturn->customer_id,
+                        'sales_order_id' => $salesReturn->sales_order_id,
+                        'warehouse_id' => $salesReturn->warehouse_id,
+                        'item_count' => $salesReturn->items->count(),
+                        'total_quantity' => (string) $totalQuantity->toScale(
+                            4,
+                            RoundingMode::HalfUp
+                        ),
+                    ],
+                ],
+            );
 
             return $salesReturn->fresh([
                 'customer',
@@ -308,10 +397,35 @@ class SalesReturnService
                 ]);
             }
 
+            $oldStatus = $salesReturn->status->value;
+
             $salesReturn->update([
                 'status' => SalesReturnStatus::COMPLETED,
                 'completed_at' => now(),
             ]);
+
+            $this->auditLogger->log(
+                AuditEvent::UPDATED->value,
+                AuditModule::SALES_RETURNS->value,
+                "Completed sales return {$salesReturn->return_number}.",
+                [
+                    'subject_type' => SalesReturn::class,
+                    'subject_id' => $salesReturn->id,
+                    'subject_label' => "Sales return {$salesReturn->return_number}",
+                    'old_values' => [
+                        'status' => $oldStatus,
+                    ],
+                    'new_values' => [
+                        'status' => SalesReturnStatus::COMPLETED->value,
+                    ],
+                    'metadata' => [
+                        'return_number' => $salesReturn->return_number,
+                        'customer_id' => $salesReturn->customer_id,
+                        'sales_order_id' => $salesReturn->sales_order_id,
+                        'warehouse_id' => $salesReturn->warehouse_id,
+                    ],
+                ],
+            );
 
             return $salesReturn->fresh([
                 'customer',
@@ -341,9 +455,34 @@ class SalesReturnService
                 ]);
             }
 
+            $oldStatus = $salesReturn->status->value;
+
             $salesReturn->update([
                 'status' => SalesReturnStatus::CANCELLED,
             ]);
+
+            $this->auditLogger->log(
+                AuditEvent::CANCELLED->value,
+                AuditModule::SALES_RETURNS->value,
+                "Cancelled sales return {$salesReturn->return_number}.",
+                [
+                    'subject_type' => SalesReturn::class,
+                    'subject_id' => $salesReturn->id,
+                    'subject_label' => "Sales return {$salesReturn->return_number}",
+                    'old_values' => [
+                        'status' => $oldStatus,
+                    ],
+                    'new_values' => [
+                        'status' => SalesReturnStatus::CANCELLED->value,
+                    ],
+                    'metadata' => [
+                        'return_number' => $salesReturn->return_number,
+                        'customer_id' => $salesReturn->customer_id,
+                        'sales_order_id' => $salesReturn->sales_order_id,
+                        'warehouse_id' => $salesReturn->warehouse_id,
+                    ],
+                ],
+            );
 
             return $salesReturn->fresh([
                 'customer',

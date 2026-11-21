@@ -15,11 +15,15 @@ use Brick\Math\BigDecimal;
 use Brick\Math\RoundingMode;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
+use App\Domains\Audit\Enums\AuditEvent;
+use App\Domains\Audit\Enums\AuditModule;
+use App\Domains\Audit\Services\AuditLogger;
 
 class SalesInvoiceService
 {
     public function __construct(
         private SalesInvoiceNumberGenerator $numberGenerator,
+        private AuditLogger $auditLogger,
     ) {}
 
     public function createDraft(
@@ -212,6 +216,31 @@ class SalesInvoiceService
                 $invoice->items()->create($preparedItem);
             }
 
+            $this->auditLogger->log(
+                AuditEvent::CREATED->value,
+                AuditModule::SALES_INVOICES->value,
+                "Created sales invoice {$invoice->invoice_number}.",
+                [
+                    'subject_type' => SalesInvoice::class,
+                    'subject_id' => $invoice->id,
+                    'subject_label' => "Invoice {$invoice->invoice_number}",
+                    'new_values' => [
+                        'status' => SalesInvoice::STATUS_DRAFT,
+                        'customer_id' => $invoice->customer_id,
+                        'sales_order_id' => $invoice->sales_order_id,
+                        'warehouse_id' => $invoice->warehouse_id,
+                        'subtotal' => (string) $subtotal,
+                        'discount_total' => (string) $discountTotal,
+                        'tax_total' => (string) $taxTotal,
+                        'grand_total' => (string) $grandTotal,
+                        'item_count' => count($preparedItems),
+                    ],
+                    'metadata' => [
+                        'invoice_number' => $invoice->invoice_number,
+                    ],
+                ],
+            );
+
             return $invoice->load([
                 'customer',
                 'salesOrder',
@@ -242,10 +271,36 @@ class SalesInvoiceService
                 ]);
             }
 
+            $oldStatus = $invoice->status;
+
             $invoice->update([
                 'status' => SalesInvoice::STATUS_ISSUED,
                 'issued_at' => now(),
             ]);
+
+            $this->auditLogger->log(
+                AuditEvent::INVOICE_ISSUED->value,
+                AuditModule::SALES_INVOICES->value,
+                "Issued sales invoice {$invoice->invoice_number}.",
+                [
+                    'subject_type' => SalesInvoice::class,
+                    'subject_id' => $invoice->id,
+                    'subject_label' => "Invoice {$invoice->invoice_number}",
+                    'old_values' => [
+                        'status' => $oldStatus,
+                    ],
+                    'new_values' => [
+                        'status' => SalesInvoice::STATUS_ISSUED,
+                        'issued_at' => $invoice->issued_at?->toISOString(),
+                    ],
+                    'metadata' => [
+                        'invoice_number' => $invoice->invoice_number,
+                        'customer_id' => $invoice->customer_id,
+                        'sales_order_id' => $invoice->sales_order_id,
+                        'grand_total' => (string) $invoice->grand_total,
+                    ],
+                ],
+            );
 
             return $invoice->fresh([
                 'customer',
@@ -257,39 +312,65 @@ class SalesInvoiceService
             ]);
         }, 3);
     }
-
     public function cancelDraft(
         User $user,
         int $invoiceId,
-    ): SalesInvoice {
-        return DB::transaction(function () use ($user, $invoiceId) {
-            $invoice = SalesInvoice::query()
-                ->lockForUpdate()
-                ->findOrFail($invoiceId);
+        ): SalesInvoice {
+            return DB::transaction(function () use ($user, $invoiceId) {
+                $invoice = SalesInvoice::query()
+                    ->lockForUpdate()
+                    ->findOrFail($invoiceId);
 
-            if ($invoice->status !== SalesInvoice::STATUS_DRAFT) {
-                throw ValidationException::withMessages([
-                    'invoice' => 'Only draft invoices can be cancelled.',
+                if ($invoice->status !== SalesInvoice::STATUS_DRAFT) {
+                    throw ValidationException::withMessages([
+                        'invoice' => 'Only draft invoices can be cancelled.',
+                    ]);
+                }
+
+                $oldStatus = $invoice->status;
+
+                $invoice->update([
+                    'status' => SalesInvoice::STATUS_CANCELLED,
+                    'cancelled_by' => $user->id,
+                    'cancelled_at' => now(),
                 ]);
-            }
 
-            $invoice->update([
-                'status' => SalesInvoice::STATUS_CANCELLED,
-                'cancelled_by' => $user->id,
-                'cancelled_at' => now(),
-            ]);
+                $this->auditLogger->log(
+                    AuditEvent::INVOICE_CANCELLED->value,
+                    AuditModule::SALES_INVOICES->value,
+                    "Cancelled sales invoice {$invoice->invoice_number}.",
+                    [
+                        'subject_type' => SalesInvoice::class,
+                        'subject_id' => $invoice->id,
+                        'subject_label' => "Invoice {$invoice->invoice_number}",
+                        'old_values' => [
+                            'status' => $oldStatus,
+                        ],
+                        'new_values' => [
+                            'status' => SalesInvoice::STATUS_CANCELLED,
+                            'cancelled_by' => $user->id,
+                        ],
+                        'metadata' => [
+                            'invoice_number' => $invoice->invoice_number,
+                            'customer_id' => $invoice->customer_id,
+                            'sales_order_id' => $invoice->sales_order_id,
+                            'grand_total' => (string) $invoice->grand_total,
+                        ],
+                    ],
+                );
 
-            return $invoice->fresh([
-                'customer',
-                'salesOrder',
-                'warehouse',
-                'user',
-                'items.product',
-            ]);
-        }, 3);
-    }
+                return $invoice->fresh([
+                    'customer',
+                    'salesOrder',
+                    'warehouse',
+                    'user',
+                    'items.product',
+                ]);
+            }, 3);
+        }
     
-    public function getInvoices(array $filters = [])
+   
+        public function getInvoices(array $filters = [])
     {
         $query = SalesInvoice::query()
             ->with([

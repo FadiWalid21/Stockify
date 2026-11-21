@@ -15,9 +15,16 @@ use App\Support\Query\QueryFilter;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 use Illuminate\Database\Eloquent\Builder;
+use App\Domains\Audit\Enums\AuditEvent;
+use App\Domains\Audit\Enums\AuditModule;
+use App\Domains\Audit\Services\AuditLogger;
 
 class InventoryService
 {
+    public function __construct(
+    private readonly AuditLogger $auditLogger,
+    ) {}
+
     public function stockIn(
         User $user,
         int $productId,
@@ -94,8 +101,34 @@ class InventoryService
                 ]);
             }
 
-            // Increase the stock quantity atomically.
+            $previousQuantity = (string) $balance->quantity;
             $balance->increment('quantity', $quantity);
+            $balance->refresh();
+
+            $this->auditLogger->log(
+                AuditEvent::STOCK_IN->value,
+                AuditModule::INVENTORY->value,
+                "Stock received for product {$product->name} at warehouse {$warehouse->name}.",
+                [
+                    'subject_type' => InventoryOperation::class,
+                    'subject_id' => $operation->id,
+                    'subject_label' => "Stock In #{$operation->id}",
+                    'old_values' => [
+                        'quantity' => $previousQuantity,
+                    ],
+                    'new_values' => [
+                        'quantity' => (string) $balance->quantity,
+                    ],
+                    'metadata' => [
+                        'product_id' => $product->id,
+                        'product_name' => $product->name,
+                        'warehouse_id' => $warehouse->id,
+                        'warehouse_name' => $warehouse->name,
+                        'movement_quantity' => (string) $quantity,
+                        'reference' => $reference,
+                    ],
+                ],
+            );
 
             return $operation->load('stockMovements');
         }, attempts: 3);
@@ -197,8 +230,37 @@ class InventoryService
                 'notes' => $notes,
             ]);
 
+            // Capture the balance before the stock-out.
+            $previousQuantity = (string) $balance->quantity;
+
             // Decrease the inventory balance.
             $balance->decrement('quantity', $quantity);
+            $balance->refresh();
+
+            $this->auditLogger->log(
+                AuditEvent::STOCK_OUT->value,
+                AuditModule::INVENTORY->value,
+                "Stock issued for product {$product->name} at warehouse {$warehouse->name}.",
+                [
+                    'subject_type' => InventoryOperation::class,
+                    'subject_id' => $operation->id,
+                    'subject_label' => "Stock Out #{$operation->id}",
+                    'old_values' => [
+                        'quantity' => $previousQuantity,
+                    ],
+                    'new_values' => [
+                        'quantity' => (string) $balance->quantity,
+                    ],
+                    'metadata' => [
+                        'product_id' => $product->id,
+                        'product_name' => $product->name,
+                        'warehouse_id' => $warehouse->id,
+                        'warehouse_name' => $warehouse->name,
+                        'movement_quantity' => (string) $quantity,
+                        'reference' => $reference,
+                    ],
+                ],
+            );
 
             return $operation->load('stockMovements');
 
@@ -297,8 +359,37 @@ class InventoryService
                 ]);
             }
 
+            // Capture the balance before the opening balance.
+            $previousQuantity = (string) $balance->quantity;
+
             // Increase the stock quantity.
             $balance->increment('quantity', $quantity);
+            $balance->refresh();
+
+            $this->auditLogger->log(
+                AuditEvent::CREATED->value,
+                AuditModule::INVENTORY->value,
+                "Opening balance recorded for product {$product->name} at warehouse {$warehouse->name}.",
+                [
+                    'subject_type' => InventoryOperation::class,
+                    'subject_id' => $operation->id,
+                    'subject_label' => "Opening Balance #{$operation->id}",
+                    'old_values' => [
+                        'quantity' => $previousQuantity,
+                    ],
+                    'new_values' => [
+                        'quantity' => (string) $balance->quantity,
+                    ],
+                    'metadata' => [
+                        'product_id' => $product->id,
+                        'product_name' => $product->name,
+                        'warehouse_id' => $warehouse->id,
+                        'warehouse_name' => $warehouse->name,
+                        'movement_quantity' => (string) $quantity,
+                        'reference' => $reference,
+                    ],
+                ],
+            );
 
             return $operation->load('stockMovements');
         }, attempts: 3);
@@ -387,9 +478,38 @@ class InventoryService
                 'notes' => $reason,
             ]);
 
+            // Capture the balance before adjustment.
+            $previousQuantity = (string) $balance->quantity;
+
+            // Update the inventory balance.
             $balance->update([
                 'quantity' => $newQuantity,
             ]);
+
+            $this->auditLogger->log(
+                AuditEvent::STOCK_ADJUSTED->value,
+                AuditModule::INVENTORY->value,
+                "Stock adjusted for product {$product->name} at warehouse {$warehouse->name}.",
+                [
+                    'subject_type' => InventoryOperation::class,
+                    'subject_id' => $operation->id,
+                    'subject_label' => "Stock Adjustment #{$operation->id}",
+                    'old_values' => [
+                        'quantity' => $previousQuantity,
+                    ],
+                    'new_values' => [
+                        'quantity' => (string) $balance->quantity,
+                    ],
+                    'metadata' => [
+                        'product_id' => $product->id,
+                        'product_name' => $product->name,
+                        'warehouse_id' => $warehouse->id,
+                        'warehouse_name' => $warehouse->name,
+                        'adjustment_difference' => (string) $difference,
+                        'reference' => $reference,
+                    ],
+                ],
+            );
 
             return $operation->load('stockMovements');
         }, attempts: 3);

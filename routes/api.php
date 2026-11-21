@@ -1,5 +1,7 @@
 <?php
 
+use App\Http\Controllers\Api\V1\Audit\ActivityLogController;
+use App\Http\Controllers\Api\V1\Audit\AuditLogController;
 use App\Http\Controllers\Api\V1\Auth\LoginController;
 use App\Http\Controllers\Api\V1\Auth\LogoutController;
 use App\Http\Controllers\Api\V1\Auth\MeController;
@@ -453,6 +455,26 @@ Route::prefix('v1')->group(function () {
         Route::get('/reports/financial/summary',
         [FinancialSummaryReportController::class, 'summary'])
             ->middleware('permission:reports.financial.view');
+
+        Route::get('/audit-logs', [AuditLogController::class, 'index'])
+            ->middleware('permission:audit_logs.view');
+
+        Route::get('/audit-logs/export', [AuditLogController::class, 'export'])
+            ->middleware('permission:audit_logs.export');
+
+        Route::get('/audit-logs/{id}', [AuditLogController::class, 'show'])
+            ->whereNumber('id')
+            ->middleware('permission:audit_logs.view');
+
+        // Activity Logs
+        Route::get('/activity-logs',
+        [ActivityLogController::class, 'index'])
+            ->middleware('permission:activity_logs.view');
+
+        Route::get('/activity-logs/{id}',
+        [ActivityLogController::class, 'show'])
+            ->whereNumber('id')
+            ->middleware('permission:activity_logs.view');
         // Categories
         Route::apiResource('categories', CategoryController::class);
 

@@ -102,6 +102,9 @@ class DefaultRoleProvisioner
                     'reports.purchases.view',
                     'reports.inventory.view',
                     'reports.financial.view',
+
+                    'audit_logs.view',
+                    'activity_logs.view',
                 ],
             ],
 
